@@ -3,8 +3,4 @@ __pycache__/
 .venv/
 .pytest_cache/
 .env
-server_url.txt
 *.log
-cloudflared
-cloudflared.exe
-.ipynb_checkpoints/
