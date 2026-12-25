@@ -43,7 +43,7 @@ class Condition:
     subject_id: str
     expected: str
     field: str = "state"
-    min_confidence: float = 0.65
+    min_confidence: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -175,7 +175,7 @@ class StateEngine:
         self._previous_statuses = {task_id: TaskStatus.PENDING for task_id in self.graph.tasks}
 
     @staticmethod
-    def _confident(subject: Observation, minimum: float = 0.65) -> bool:
+    def _confident(subject: Observation, minimum: float = 0.5) -> bool:
         threshold = subject.attributes.get("state_min_confidence", minimum)
         return subject.status == ObservationStatus.OBSERVED and subject.confidence >= threshold
 

@@ -7,6 +7,7 @@ from math import isfinite
 from numbers import Integral
 from pathlib import Path
 from typing import Any
+import torch
 
 from . import PROJECT_ROOT
 from .engine import EngineOutput, Observation, ObservationStatus, PerceptionSnapshot, StateEngine
@@ -68,10 +69,9 @@ class SonderCore:
         weights_path: str | Path | None = None,
         model: Any | None = None,
         engine: StateEngine | None = None,
-        inference_confidence: float = 0.25,
-        state_confidence: float = 0.65,
+        inference_confidence: float = 0.5,
+        state_confidence: float = 0.5,
         image_size: int = 640,
-        device: str | int | None = None,
     ):
         self.weights_path = (
             Path(weights_path) if weights_path is not None
@@ -80,7 +80,7 @@ class SonderCore:
         self.inference_confidence = inference_confidence
         self.state_confidence = state_confidence
         self.image_size = image_size
-        self.device = device
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.engine = engine or StateEngine()
         if not 0.0 <= inference_confidence <= 1.0 or not 0.0 <= state_confidence <= 1.0:
             raise ValueError("Confidence thresholds must be between 0 and 1.")
@@ -117,9 +117,8 @@ class SonderCore:
             "imgsz": self.image_size,
             "conf": self.inference_confidence,
             "verbose": False,
+            "device": self.device,
         }
-        if self.device is not None:
-            options["device"] = self.device
         results = self.model.predict(source=image, **options)
         if not results:
             raise RuntimeError("YOLO returned no result for the input image.")

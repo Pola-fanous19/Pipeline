@@ -61,8 +61,8 @@ class SonderVisualizer:
         target = self._target(detections, snapshot, decision, component)
         component_observation = snapshot.components.get(component) if component else None
         source_threshold = (
-            component_observation.attributes.get("state_min_confidence", .65)
-            if component_observation else .65
+            component_observation.attributes.get("state_min_confidence", .5)
+            if component_observation else .5
         )
         source = max(
             (item for item in detections if component and item.class_id == PHYSICAL[component]
@@ -226,7 +226,14 @@ class SonderVisualizer:
 
     @staticmethod
     def _glow(image,mask,color):
-        blur=cv2.GaussianBlur(mask,(0,0),max(1,image.shape[1]/420))
+        sigma = max(1, image.shape[1] / 420)
+        x, y, width, height = cv2.boundingRect(mask)
+        if width == 0:
+            return
+        padding = int(np.ceil(4 * sigma)) + 1
+        region = np.s_[max(0, y-padding):y+height+padding, max(0, x-padding):x+width+padding]
+        image, mask = image[region], mask[region]
+        blur=cv2.GaussianBlur(mask,(0,0),sigma)
         alpha=(blur.astype(np.float32)/255*.55)[...,None]
         image[:]=np.clip(image*(1-alpha)+np.array(color)*alpha,0,255).astype(np.uint8)
         alpha=(mask.astype(np.float32)/255)[...,None]

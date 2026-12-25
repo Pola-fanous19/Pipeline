@@ -7,7 +7,9 @@ Press Q or Escape in the preview window to stop.
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -22,6 +24,7 @@ except ImportError as exc:
     raise SystemExit("OpenCV is required. Install it with: pip install opencv-python") from exc
 
 from . import PROJECT_ROOT
+from .stream import FrameStream
 from .main import COMPONENT_REGIONS, SonderCore
 from .engine import ObservationStatus, PerceptionSnapshot
 from .visualize import SonderVisualizer
@@ -109,29 +112,62 @@ def select_camera(requested: str) -> tuple[int, str]:
     return matches[0]
 
 
+def orient_frame(frame, turns, mirror):
+    if turns:
+        rotation = (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_180, cv2.ROTATE_90_COUNTERCLOCKWISE)[turns - 1]
+        frame = cv2.rotate(frame, rotation)
+    return cv2.flip(frame, 1) if mirror else frame
+
+
+def droidcam_output_size(camera_index, backend):
+    if sys.platform != "win32" or "APPDATA" not in os.environ:
+        return None
+    from cv2_enumerate_cameras import enumerate_cameras
+    if not any(device.index == camera_index and "droidcam" in device.name.lower()
+               for device in enumerate_cameras(backend)):
+        return None
+    root = Path(os.environ["APPDATA"]) / "droidcam-obs-client"
+    config = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        config.read(root / "global.ini", encoding="utf-8-sig")
+        profile = config["Basic"]["ProfileDir"]
+        config.read(root / "basic" / "profiles" / profile / "basic.ini", encoding="utf-8-sig")
+        width, height = (config.getint("Video", key) for key in ("OutputCX", "OutputCY"))
+        return (width, height) if min(width, height) > 0 else None
+    except (KeyError, ValueError, OSError, configparser.Error):
+        return None
+
+
 class LatestFrameCamera:
     """Capture continuously while keeping only the latest frame, not a queue."""
 
-    def __init__(self, camera_index: int, width: int | None = None, height: int | None = None):
-        if (width is None) != (height is None):
-            raise ValueError("Specify both camera width and height, or leave both unset.")
-        if width is not None and (width <= 0 or height <= 0):
-            raise ValueError("Camera width and height must be positive.")
-        self.capture = (
-            cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-            if sys.platform == "win32" else cv2.VideoCapture(camera_index)
-        )
-        if not self.capture.isOpened():
-            self.capture.release()
-            raise RuntimeError(f"Could not open camera index {camera_index}.")
-        # Preserve the source's negotiated default unless explicitly overridden.
-        if width is not None:
-            self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    def __init__(self, camera_index: int):
+        self.capture = None
+        backends = (cv2.CAP_DSHOW, cv2.CAP_MSMF) if sys.platform == "win32" else (cv2.CAP_ANY,)
+        for backend in backends:
+            size = droidcam_output_size(camera_index, backend)
+            if size:
+                capture = cv2.VideoCapture(camera_index, backend, [
+                    cv2.CAP_PROP_FRAME_WIDTH, size[0], cv2.CAP_PROP_FRAME_HEIGHT, size[1]])
+                if capture.isOpened() and capture.grab():
+                    self.capture = capture
+                    break
+                capture.release()
+            capture = cv2.VideoCapture(camera_index, backend)
+            if capture.isOpened():
+                self.capture = capture
+                break
+            capture.release()
+        if self.capture is None:
+            raise RuntimeError(
+                f"Could not open camera index {camera_index} with DirectShow or Media Foundation."
+            )
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.frame: Any | None = None
         self.sequence = 0
+        self.turns = 0
+        self.mirror = False
         self.error: str | None = None
         self.last_frame_at = time.monotonic()
         self.thread = threading.Thread(target=self._capture_loop, daemon=True)
@@ -150,13 +186,22 @@ class LatestFrameCamera:
                 self.error = "Camera stopped delivering frames."
                 return
             with self.lock:
-                self.frame = frame
+                self.frame = orient_frame(frame, self.turns, self.mirror)
                 self.sequence += 1
                 self.last_frame_at = time.monotonic()
 
+    def adjust_orientation(self, rotate):
+        with self.lock:
+            if rotate:
+                self.turns = (self.turns + 1) % 4
+            else:
+                self.mirror = not self.mirror
+            self.frame = None
+
     def latest(self) -> tuple[Any | None, int]:
         with self.lock:
-            return (None if self.frame is None else self.frame.copy(), self.sequence)
+            # Capture replaces this array; the renderer draws on its own copy.
+            return self.frame, self.sequence
 
     def close(self) -> None:
         self.stop_event.set()
@@ -168,7 +213,7 @@ class LatestFrameCamera:
 class ConsecutiveStateFilter:
     """Require the same confident state across several processed frames."""
 
-    def __init__(self, frames: int, min_confidence: float = 0.65):
+    def __init__(self, frames: int, min_confidence: float = 0.5):
         if frames < 1:
             raise ValueError("confirm_frames must be at least 1.")
         if not 0.0 <= min_confidence <= 1.0:
@@ -322,6 +367,8 @@ def fit_frame_to_window(frame: Any, width: int, height: int) -> Any:
     if width <= 0 or height <= 0:
         return frame
     frame_height, frame_width = frame.shape[:2]
+    if (width, height) == (frame_width, frame_height):
+        return frame
     scale = min(width / frame_width, height / frame_height)
     fitted_width = max(1, min(width, round(frame_width * scale)))
     fitted_height = max(1, min(height, round(frame_height * scale)))
@@ -411,20 +458,23 @@ def run(args: argparse.Namespace) -> None:
         inference_confidence=args.confidence,
         state_confidence=args.state_confidence,
         image_size=args.image_size,
-        device=args.device,
     )
     confirmer = ConsecutiveStateFilter(args.confirm_frames, args.state_confidence)
+    print(f"Inference device: {core.device.upper()}")
     visualizer = SonderVisualizer()
-    camera = LatestFrameCamera(camera_index, args.camera_width, args.camera_height)
+    camera = LatestFrameCamera(camera_index)
     worker = LiveInferenceWorker(camera, core, confirmer)
+    stream = None
     try:
+        stream = FrameStream()
+        stream.start()
         camera.start()
         worker.start()
-        print("Camera is live. Press Q/Escape to stop or R to reset assembly history.")
+        print("Camera is live. T: rotate 90 degrees. M: mirror. Q/Escape: stop. R: reset.")
         window_name = "Assembly assistant"
         # Fit the image ourselves: Windows HighGUI can stretch it when maximized.
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO)
-        window_sized = False
+        window_shape = None
         resolution_reported = False
         while True:
             if camera.error is not None:
@@ -441,7 +491,7 @@ def run(args: argparse.Namespace) -> None:
                     actual_height, actual_width = frame.shape[:2]
                     print(f"Camera resolution: {actual_width}x{actual_height}")
                     resolution_reported = True
-                if packet is not None and time.perf_counter()-packet[5] < 2.0:
+                if packet is not None and packet[0].shape == frame.shape and time.perf_counter()-packet[5] < 2.0:
                     processed, detections, snapshot, decision, process_fps, _ = packet
                     # Keep boxes aligned to the exact frame that produced them.
                     # Re-render it each display tick so entrances and dashes animate smoothly.
@@ -450,14 +500,13 @@ def run(args: argparse.Namespace) -> None:
                     )
                 else:
                     visualizer.reset()
-                if not window_sized:
+                if window_shape != displayed.shape[:2]:
                     view_h, view_w = displayed.shape[:2]
-                    target_h = min(820, view_h)
-                    target_w = int(view_w * target_h / view_h)
-                    cv2.resizeWindow(window_name, target_w, target_h)
-                    window_sized = True
+                    cv2.resizeWindow(window_name, view_w, view_h)
+                    window_shape = displayed.shape[:2]
 
             if displayed is not None:
+                stream.publish(displayed)
                 _, _, viewport_width, viewport_height = cv2.getWindowImageRect(window_name)
                 cv2.imshow(
                     window_name,
@@ -471,7 +520,13 @@ def run(args: argparse.Namespace) -> None:
             if key in (ord("r"), ord("R")):
                 worker.reset()
                 visualizer.reset()
+            if key in (ord("t"), ord("T"), ord("m"), ord("M")):
+                camera.adjust_orientation(key in (ord("t"), ord("T")))
+                worker.reset()
+                visualizer.reset()
     finally:
+        if stream is not None:
+            stream.close()
         worker.close()
         camera.close()
         cv2.destroyAllWindows()
@@ -481,19 +536,15 @@ def parse_args() -> argparse.Namespace:
     default_weights = PROJECT_ROOT / "models" / "best.pt"
     parser = argparse.ArgumentParser(description="Live Sonder motherboard detection and next-step guidance")
     parser.add_argument("--camera", default="0", help="Original camera index (default: 0), device name, or auto")
-    parser.add_argument("--camera-width", type=int, default=None, help="Optional capture width override; default: camera setting")
-    parser.add_argument("--camera-height", type=int, default=None, help="Optional capture height override; default: camera setting")
     parser.add_argument("--list-cameras", action="store_true", help="List Windows cameras without opening them")
     parser.add_argument("--weights", type=Path, default=default_weights)
     parser.add_argument("--image-size", type=int, default=640)
-    parser.add_argument("--confidence", type=float, default=0.25,
+    parser.add_argument("--confidence", type=float, default=0.5,
                         help="YOLO box threshold")
-    parser.add_argument("--state-confidence", type=float, default=0.65,
+    parser.add_argument("--state-confidence", type=float, default=0.5,
                         help="Minimum confidence for component state")
     parser.add_argument("--confirm-frames", type=int, default=2,
                         help="Consecutive processed frames required to confirm a state")
-    parser.add_argument("--device", default=None,
-                        help="Ultralytics device, for example cpu, 0, or 0,1")
     return parser.parse_args()
 
 
