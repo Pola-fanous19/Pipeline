@@ -101,11 +101,20 @@ class SonderCore:
                 from ultralytics import YOLO
             except ImportError as exc:
                 raise RuntimeError("Install Ultralytics 8.4.228 to run model inference.") from exc
-            self.model = YOLO(str(self.weights_path))
+            weights = self.weights_path
+            # ponytail: in-place sibling .onnx cache on CPU; add atomic temp-file export if concurrent runs matter
+            if self.device == "cpu" and weights.suffix.lower() == ".pt":
+                onnx_path = weights.with_suffix(".onnx")
+                if not onnx_path.is_file() or onnx_path.stat().st_mtime < weights.stat().st_mtime:
+                    pt_model = YOLO(str(weights))
+                    self._validate_classes(pt_model)
+                    pt_model.export(format="onnx", dynamic=True, simplify=False)
+                weights = onnx_path
+            self.model = YOLO(str(weights))
             self._validate_classes()
 
-    def _validate_classes(self) -> None:
-        names = self.model.names
+    def _validate_classes(self, model: Any | None = None) -> None:
+        names = (self.model if model is None else model).names
         if isinstance(names, dict):
             names = [names[index] for index in range(len(names))]
         if tuple(names) != CLASS_NAMES:
